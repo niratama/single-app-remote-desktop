@@ -140,7 +140,7 @@ public static class ClientHtml
                     </svg>
                 </button>
                 <button id="btnRightClick" title="スマホ/タッチ操作時に右クリックとして送信">右クリックモード: OFF</button>
-                <button id="btnDragMode" title="ドラッグ移動の有効化">ドラッグ操作: OFF</button>
+                <button id="btnDragMode" class="active" title="ドラッグ操作の有効化（OFF時はタップ/クリック専用）">ドラッグ操作: ON</button>
                 <input id="txtSend" type="text" placeholder="テキスト送信 (Enter)" />
                 <button id="btnSendText">送信</button>
                 <button id="btnFullscreen">全画面</button>
@@ -171,8 +171,11 @@ public static class ClientHtml
 
             let ws = null;
             let rightClickMode = false;
-            let dragMode = false;
+            let dragMode = true;
             let isPointerDown = false;
+            let activePointerId = null;
+            let activeButton = 0;
+            let lastDragCoords = { x: 0, y: 0 };
             let frameCount = 0;
             let lastMoveSent = 0;
             let targetState = "active";
@@ -196,10 +199,28 @@ public static class ClientHtml
                 }
             });
 
+            function releaseActiveDrag() {
+                if (!isPointerDown) return;
+                const wasDrag = dragMode;
+                const btn = activeButton;
+                const { x, y } = lastDragCoords;
+                isPointerDown = false;
+                activePointerId = null;
+                if (wasDrag && targetState !== "closed") {
+                    sendJson({ type: "pointerup", x, y, button: btn });
+                }
+            }
+
             btnDragMode.addEventListener("click", () => {
+                releaseActiveDrag();
                 dragMode = !dragMode;
                 btnDragMode.classList.toggle("active", dragMode);
                 btnDragMode.textContent = `ドラッグ操作: ${dragMode ? "ON" : "OFF"}`;
+            });
+
+            window.addEventListener("blur", releaseActiveDrag);
+            document.addEventListener("visibilitychange", () => {
+                if (document.hidden) releaseActiveDrag();
             });
 
             btnFullscreen.addEventListener("click", () => {
@@ -220,8 +241,19 @@ public static class ClientHtml
             function getRelativeCoords(e) {
                 const rect = canvas.getBoundingClientRect();
                 if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-                const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                let drawLeft = rect.left;
+                let drawTop = rect.top;
+                let drawWidth = rect.width;
+                let drawHeight = rect.height;
+                if (canvas.width > 0 && canvas.height > 0) {
+                    const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+                    drawWidth = canvas.width * scale;
+                    drawHeight = canvas.height * scale;
+                    drawLeft = rect.left + (rect.width - drawWidth) / 2;
+                    drawTop = rect.top + (rect.height - drawHeight) / 2;
+                }
+                const x = Math.max(0, Math.min(1, (e.clientX - drawLeft) / drawWidth));
+                const y = Math.max(0, Math.min(1, (e.clientY - drawTop) / drawHeight));
                 return { x, y };
             }
 
@@ -231,49 +263,63 @@ public static class ClientHtml
 
             canvas.addEventListener("pointerdown", (e) => {
                 if (targetState === "closed") return;
+                if (e.pointerType === "mouse" && e.button !== 0 && e.button !== 2) return;
+                if (isPointerDown && activePointerId !== null && activePointerId !== e.pointerId) return;
+
                 canvas.focus();
                 e.preventDefault();
                 isPointerDown = true;
-                canvas.setPointerCapture(e.pointerId);
+                activePointerId = e.pointerId;
+                try { canvas.setPointerCapture(e.pointerId); } catch {}
+
+                const coords = getRelativeCoords(e);
+                const isRight = e.button === 2 || rightClickMode;
+                activeButton = isRight ? 2 : 0;
+                lastDragCoords = coords;
 
                 if (dragMode) {
-                    const { x, y } = getRelativeCoords(e);
-                    const isRight = e.button === 2 || rightClickMode;
-                    sendJson({ type: "pointerdown", x, y, button: isRight ? 2 : 0 });
+                    sendJson({ type: "pointerdown", x: coords.x, y: coords.y, button: activeButton });
                 }
             });
 
             canvas.addEventListener("pointermove", (e) => {
                 if (!dragMode || !isPointerDown || targetState === "closed") return;
+                if (activePointerId !== null && e.pointerId !== activePointerId) return;
+                const coords = getRelativeCoords(e);
+                lastDragCoords = coords;
                 const now = performance.now();
-                if (now - lastMoveSent < 25) return;
+                if (now - lastMoveSent < 16) return;
                 lastMoveSent = now;
-                const { x, y } = getRelativeCoords(e);
-                sendJson({ type: "pointermove", x, y });
+                sendJson({ type: "pointermove", x: coords.x, y: coords.y });
             });
 
             canvas.addEventListener("pointerup", (e) => {
                 if (!isPointerDown) return;
+                if (activePointerId !== null && e.pointerId !== activePointerId) return;
                 isPointerDown = false;
+                activePointerId = null;
+                try { canvas.releasePointerCapture(e.pointerId); } catch {}
                 if (targetState === "closed") return;
                 e.preventDefault();
-                const { x, y } = getRelativeCoords(e);
-                const isRight = e.button === 2 || rightClickMode;
+                const coords = getRelativeCoords(e);
+                lastDragCoords = coords;
 
                 if (dragMode) {
-                    sendJson({ type: "pointerup", x, y, button: isRight ? 2 : 0 });
+                    sendJson({ type: "pointerup", x: coords.x, y: coords.y, button: activeButton });
                 } else {
-                    sendJson({ type: isRight ? "rightclick" : "click", x, y });
+                    sendJson({ type: activeButton === 2 ? "rightclick" : "click", x: coords.x, y: coords.y });
                 }
             });
 
             canvas.addEventListener("pointercancel", (e) => {
                 if (!isPointerDown) return;
+                if (activePointerId !== null && e.pointerId !== activePointerId) return;
                 isPointerDown = false;
+                activePointerId = null;
                 if (dragMode && targetState !== "closed") {
-                    const { x, y } = getRelativeCoords(e);
-                    const isRight = e.button === 2 || rightClickMode;
-                    sendJson({ type: "pointerup", x, y, button: isRight ? 2 : 0 });
+                    const coords = getRelativeCoords(e);
+                    lastDragCoords = coords;
+                    sendJson({ type: "pointerup", x: coords.x, y: coords.y, button: activeButton });
                 }
             });
 

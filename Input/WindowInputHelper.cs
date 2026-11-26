@@ -8,7 +8,7 @@ namespace SingleAppRemote.Input;
 
 public static class WindowInputHelper
 {
-    private const int MaxQueuedInputs = 64;
+    private const int MaxQueuedInputs = 128;
     private const int MaxTextLength = 256;
 
     private sealed record QueuedInput(HostConfig Config, JsonElement Payload);
@@ -26,6 +26,7 @@ public static class WindowInputHelper
     private static CancellationTokenSource? _restoreCursorCts;
     private static bool _isDragging;
     private static int _dragButton;
+    private static long _dragDownTickMs;
     private static InputMode _lastDragMode = InputMode.SendInputRestoreCursor;
 
     static WindowInputHelper()
@@ -72,7 +73,7 @@ public static class WindowInputHelper
         if (wasDragging && activeMode != InputMode.PostMessage)
         {
             uint upFlag = btn == 2 ? NativeMethods.MOUSEEVENTF_RIGHTUP : NativeMethods.MOUSEEVENTF_LEFTUP;
-            NativeMethods.mouse_event(upFlag, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(upFlag);
             ScheduleCursorRestore(activeMode, 50);
         }
     }
@@ -346,6 +347,100 @@ public static class WindowInputHelper
         Thread.Sleep(25);
     }
 
+    /// <summary>
+    /// 仮想デスクトップ全体に対応した SendInput 絶対移動イベントを送信する。
+    /// SetCursorPos のみでは Win32 スクロールバーのモーダル追跡や UWP / WinUI / Chromium のドラッグが
+    /// ポインタ移動を認識できないため、必ず MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK を発行する。
+    /// </summary>
+    private static void SendMouseMove(int absX, int absY)
+    {
+        int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+        int vy = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+        int vw = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
+        int vh = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+
+        if (vw <= 0 || vh <= 0)
+        {
+            NativeMethods.SetCursorPos(absX, absY);
+            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_MOVE, 0, 0, 0, UIntPtr.Zero);
+            return;
+        }
+
+        int dx = Math.Clamp((int)Math.Floor(((absX - vx) + 0.5) * 65536.0 / vw), 0, 65535);
+        int dy = Math.Clamp((int)Math.Floor(((absY - vy) + 0.5) * 65536.0 / vh), 0, 65535);
+
+        var inputs = new[]
+        {
+            new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = dx,
+                        dy = dy,
+                        mouseData = 0,
+                        dwFlags = NativeMethods.MOUSEEVENTF_MOVE |
+                                  NativeMethods.MOUSEEVENTF_ABSOLUTE |
+                                  NativeMethods.MOUSEEVENTF_VIRTUALDESK,
+                        time = 0,
+                        dwExtraInfo = UIntPtr.Zero
+                    }
+                }
+            }
+        };
+        NativeMethods.SendInput(1, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+    }
+
+    private static void SendMouseButton(uint buttonFlag)
+    {
+        var inputs = new[]
+        {
+            new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = 0,
+                        dy = 0,
+                        mouseData = 0,
+                        dwFlags = buttonFlag,
+                        time = 0,
+                        dwExtraInfo = UIntPtr.Zero
+                    }
+                }
+            }
+        };
+        NativeMethods.SendInput(1, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+    }
+
+    private static void SendMouseWheel(int wheelDelta)
+    {
+        var inputs = new[]
+        {
+            new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = 0,
+                        dy = 0,
+                        mouseData = wheelDelta,
+                        dwFlags = NativeMethods.MOUSEEVENTF_WHEEL,
+                        time = 0,
+                        dwExtraInfo = UIntPtr.Zero
+                    }
+                }
+            }
+        };
+        NativeMethods.SendInput(1, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+    }
+
     private static void ExecutePointerClick(IntPtr hwnd, InputMode mode, int absX, int absY, string clickType)
     {
         if (mode == InputMode.PostMessage)
@@ -374,23 +469,22 @@ public static class WindowInputHelper
             return;
         }
 
-        // 1. カーソル移動 + MOVE イベントで UWP/XAML にボタン上のホバーを即認識させる
-        NativeMethods.SetCursorPos(absX, absY);
-        NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_MOVE, 0, 0, 0, UIntPtr.Zero);
+        // 1. 絶対移動イベントで UWP/XAML 等にボタン上のホバーを即認識させる
+        SendMouseMove(absX, absY);
         Thread.Sleep(10);
 
         // 2. クリック注入（連打に追従できるよう最小限の押下時間に短縮）
         if (clickType == "rightclick")
         {
-            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(NativeMethods.MOUSEEVENTF_RIGHTDOWN);
             Thread.Sleep(12);
-            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(NativeMethods.MOUSEEVENTF_RIGHTUP);
         }
         else
         {
-            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(NativeMethods.MOUSEEVENTF_LEFTDOWN);
             Thread.Sleep(12);
-            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(NativeMethods.MOUSEEVENTF_LEFTUP);
         }
 
         // 次のクリックとの間に最低8msの間隔だけ空け、カーソル復帰はデバウンスタイマーに任せる
@@ -416,20 +510,31 @@ public static class WindowInputHelper
                 int mk = button == 2 ? NativeMethods.MK_RBUTTON : NativeMethods.MK_LBUTTON;
                 NativeMethods.PostMessage(targetChild, msg, (IntPtr)mk, lParam);
             }
-            else if (evType == "pointermove" && _isDragging)
+            else if (evType == "pointermove")
             {
-                int mk = _dragButton == 2 ? NativeMethods.MK_RBUTTON : NativeMethods.MK_LBUTTON;
-                NativeMethods.PostMessage(targetChild, NativeMethods.WM_MOUSEMOVE, (IntPtr)mk, lParam);
-            }
-            else if (evType == "pointerup" && _isDragging)
-            {
+                bool dragging;
                 int activeBtn;
                 lock (StateLock)
                 {
+                    dragging = _isDragging;
+                    activeBtn = _dragButton;
+                }
+                if (!dragging) return;
+                int mk = activeBtn == 2 ? NativeMethods.MK_RBUTTON : NativeMethods.MK_LBUTTON;
+                NativeMethods.PostMessage(targetChild, NativeMethods.WM_MOUSEMOVE, (IntPtr)mk, lParam);
+            }
+            else if (evType == "pointerup")
+            {
+                bool wasDragging;
+                int activeBtn;
+                lock (StateLock)
+                {
+                    wasDragging = _isDragging;
                     activeBtn = _dragButton;
                     _isDragging = false;
                     _dragButton = 0;
                 }
+                if (!wasDragging) return;
                 uint msg = activeBtn == 2 ? NativeMethods.WM_RBUTTONUP : NativeMethods.WM_LBUTTONUP;
                 NativeMethods.PostMessage(targetChild, msg, IntPtr.Zero, lParam);
             }
@@ -438,6 +543,25 @@ public static class WindowInputHelper
 
         if (evType == "pointerdown")
         {
+            // 前回のドラッグ解放が欠損していた場合は安全にボタンを離してから開始する
+            bool hadPreviousDrag = false;
+            int prevBtn = 0;
+            lock (StateLock)
+            {
+                if (_isDragging)
+                {
+                    hadPreviousDrag = true;
+                    prevBtn = _dragButton;
+                    _isDragging = false;
+                    _dragButton = 0;
+                }
+            }
+            if (hadPreviousDrag)
+            {
+                uint prevUp = prevBtn == 2 ? NativeMethods.MOUSEEVENTF_RIGHTUP : NativeMethods.MOUSEEVENTF_LEFTUP;
+                SendMouseButton(prevUp);
+            }
+
             SaveCursorBeforeAction(mode);
             EnsureWindowActive(hwnd);
             if (!IsPointOnTargetWindow(hwnd, absX, absY))
@@ -445,36 +569,64 @@ public static class WindowInputHelper
                 ScheduleCursorRestore(mode);
                 return;
             }
+
+            // ホバーイベントを先に届けて自動非表示スクロールバーの展開やヒットテスト更新を完了させる
+            SendMouseMove(absX, absY);
+            Thread.Sleep(15);
+
             lock (StateLock)
             {
                 _isDragging = true;
                 _dragButton = button;
                 _lastDragMode = mode;
+                _dragDownTickMs = Environment.TickCount64;
             }
-            NativeMethods.SetCursorPos(absX, absY);
             uint downFlag = button == 2 ? NativeMethods.MOUSEEVENTF_RIGHTDOWN : NativeMethods.MOUSEEVENTF_LEFTDOWN;
-            NativeMethods.mouse_event(downFlag, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(downFlag);
         }
-        else if (evType == "pointermove" && _isDragging)
+        else if (evType == "pointermove")
         {
-            if (!IsPointOnTargetWindow(hwnd, absX, absY)) return;
-            NativeMethods.SetCursorPos(absX, absY);
-        }
-        else if (evType == "pointerup" && _isDragging)
-        {
-            int activeBtn;
+            bool dragging;
             lock (StateLock)
             {
+                dragging = _isDragging;
+            }
+            if (!dragging) return;
+
+            // ドラッグ開始後はすでにウィンドウ内へクランプ済みかつ対象側がマウスキャプチャ中のため、
+            // 端 1px の角丸/枠で WindowFromPoint が誤判定するのを防ぎつつ、別ウィンドウ割り込みのみフォアグラウンド検証で防ぐ
+            if (!IsTargetWindowForeground(hwnd)) return;
+            SendMouseMove(absX, absY);
+        }
+        else if (evType == "pointerup")
+        {
+            bool wasDragging;
+            int activeBtn;
+            long downTick;
+            lock (StateLock)
+            {
+                wasDragging = _isDragging;
                 activeBtn = _dragButton;
+                downTick = _dragDownTickMs;
                 _isDragging = false;
                 _dragButton = 0;
             }
-            if (IsPointOnTargetWindow(hwnd, absX, absY))
+            if (!wasDragging) return;
+
+            if (IsTargetWindowForeground(hwnd))
             {
-                NativeMethods.SetCursorPos(absX, absY);
+                SendMouseMove(absX, absY);
             }
+
+            // 超高速クリック/タップ時でも UWP 等が取りこぼさないよう最低 12ms の押下時間を保証
+            long elapsed = Environment.TickCount64 - downTick;
+            if (elapsed is >= 0 and < 12)
+            {
+                Thread.Sleep((int)(12 - elapsed));
+            }
+
             uint upFlag = activeBtn == 2 ? NativeMethods.MOUSEEVENTF_RIGHTUP : NativeMethods.MOUSEEVENTF_LEFTUP;
-            NativeMethods.mouse_event(upFlag, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(upFlag);
             ScheduleCursorRestore(mode);
         }
     }
@@ -500,8 +652,8 @@ public static class WindowInputHelper
             ScheduleCursorRestore(mode);
             return;
         }
-        NativeMethods.SetCursorPos(absX, absY);
-        NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_WHEEL, 0, 0, wheelDelta, UIntPtr.Zero);
+        SendMouseMove(absX, absY);
+        SendMouseWheel(wheelDelta);
         ScheduleCursorRestore(mode);
     }
 
